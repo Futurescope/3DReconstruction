@@ -1,0 +1,47 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "multiview-reconstruction"
+version = "0.1.0"
+description = "Quality-first multi-view reconstruction with CUDA and Vulkan feature matching"
+readme = "README.md"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+  "numpy>=1.26,<3",
+  "Pillow>=11,<12",
+  "pycolmap==3.13.0",
+  "taichi==1.7.4",
+  "py7zr>=1,<2",
+  "trimesh>=4.6,<5",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<9", "ruff>=0.12,<1"]
+visual = [
+  "pyglet==1.5.31",
+  "scipy>=1.15,<2",
+  "PyOpenGL>=3.1.9,<3.2",
+  "pyrender @ https://github.com/mmatl/pyrender/archive/a59963ef890891656fd17c90e12d663233dcaa99.zip",
+]
+
+[project.scripts]
+reconstruct = "reconstruction.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/reconstruction"]
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["gpu: executes kernels on a physical GPU"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B"]

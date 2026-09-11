@@ -1,0 +1,71 @@
+# 验证指南
+
+在 Windows x64 和 Python 3.11/3.12 环境中完成安装后，按以下步骤检查计算后端、
+重建产物和纹理质量。依赖版本见 `requirements.lock`。
+
+## 环境与正确性检查
+
+```powershell
+.\scripts\reconstruct.ps1 doctor --backend vulkan
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\ruff.exe check src tests scripts/render_check.py
+
+# 在目标 GPU 上检查匹配内核；NVIDIA 显卡可将 vulkan 改为 cuda
+$env:RECON_TEST_BACKEND = 'vulkan'
+.\.venv\Scripts\python.exe -m pytest -q
+Remove-Item Env:RECON_TEST_BACKEND
+```
+
+现有测试覆盖分块匹配与 NumPy float64 参考结果的比较、数据库隔离、文件锁、
+续跑完整性、失败与重跑产物保留，以及 OBJ 纹理依赖和 GLB 导出。
+
+## 完整重建
+
+示例使用 OpenMVG 的 Sceaux Castle 照片，版权属于 Pierre MOULON（2012）。
+下载器在 `data/SceauxCastle/source.json` 保存来源、提交版本和下载校验值。
+
+```powershell
+.\scripts\reconstruct.ps1 download-sample --output .\data\SceauxCastle
+.\scripts\reconstruct.ps1 run --images .\data\SceauxCastle\images --output .\runs\demo --backend vulkan --quality high --single-camera
+```
+
+已有样例时直接使用现有照片。重建输出使用新的空目录；继续相同输入与参数的运行时，
+在原命令后添加 `--resume`，核验并复用已完成的阶段。
+
+完成后检查 `runs/demo/report.json` 和 `manifest.json`：
+
+- 确认实际匹配后端、稠密重建后端和全部阶段状态。
+- 核对相机注册率、未注册照片、稀疏点数和平均重投影误差。
+- 检查三角形数量、退化三角形统计、纹理尺寸及 OBJ/GLB 输出路径。
+- 在支持 glTF 的工具中打开 GLB，并将模型与原始照片对照。
+
+计算耗时、网格密度和纹理尺寸取决于照片、质量配置及硬件，应以每次运行报告为准。
+导出器保留 UV 接缝顶点，因此顶点统计包含纹理坐标拆分。
+
+## 纹理验收
+
+安装 `visual` 可选依赖后，使用恢复的相机内参和位姿渲染最终 GLB：
+
+```powershell
+uv pip install --python .venv/Scripts/python.exe -e '.[visual]'
+.\.venv\Scripts\python.exe scripts\render_check.py .\runs\demo
+```
+
+脚本生成 `render-check.png` 和 `render-check.json`，记录模型覆盖比例、渲染与参考照片
+的平均亮度，以及照片明亮而渲染发黑的像素比例。发黑像素定义为渲染 RGB 均值小于 20、
+对应照片 RGB 均值大于 60，并在模型覆盖区域内统计。
+
+使用 `--max-dark-mismatch` 可以为固定数据集设置验收阈值。阈值应根据参考照片和
+人工对照确定；曝光差异、遮挡和材质都会影响该指标。
+
+纹理默认保留原图颜色，关闭全局及局部接缝校正。`high` 和 `ultra` 通过共面三角形
+联合选择纹理视图改善颜色连续性，具体参数见 [架构说明](architecture.md)。
+
+## 验证范围
+
+CUDA 路径需要在目标 NVIDIA 显卡上验证匹配内核、稠密重建和网格细化的实际执行。
+显式 `sm_89;sm_120` 构建脚本及检查步骤见 [CUDA 部署](cuda.md)。
+
+建筑样例的照片覆盖有限；实际物体还需检查背面、底面和遮挡区域。当前导出保留引擎
+生成的拓扑，退化三角形统计用于辅助检查。重投影误差衡量图像拟合，真实尺寸精度
+需要尺度参考和真值数据另行评估。

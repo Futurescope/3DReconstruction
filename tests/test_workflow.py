@@ -1,0 +1,163 @@
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+from reconstruction.config import Config
+from reconstruction.engine import dense_commands, validate_archive_path
+from reconstruction.images import inventory, prepare
+from reconstruction.pipeline import choose_dense_backend
+from reconstruction.workspace import Workspace, workspace_lock
+
+
+def test_cuda_and_vulkan_dense_routing():
+    assert choose_dense_backend("auto", "cuda") == "cuda"
+    assert choose_dense_backend("auto", "vulkan") == "cpu"
+    with pytest.raises(ValueError):
+        choose_dense_backend("cuda", "vulkan")
+
+
+def test_cpu_selection_disables_cuda_in_cuda_engine():
+    commands = dense_commands(
+        Path("engine"),
+        Path("scene.mvs"),
+        [Path(str(i)) for i in range(4)],
+        Config(Path("images"), Path("output")).settings(),
+        "cpu",
+        0,
+        4,
+        cuda_capable=True,
+    )
+    for index in (0, 2):
+        command = commands[index]
+        assert command[command.index("--cuda-device") + 1] == "-2"
+    assert "--export-type" in commands[-1]
+    assert "obj" in commands[-1]
+
+
+def test_cuda_commands_keep_quality_settings():
+    settings = Config(Path("images"), Path("output")).settings()
+    commands = dense_commands(
+        Path("engine"),
+        Path("scene.mvs"),
+        [Path(str(i)) for i in range(4)],
+        settings,
+        "cuda",
+        1,
+        4,
+        cuda_capable=True,
+    )
+    for index in (0, 2):
+        command = commands[index]
+        assert command[command.index("--cuda-device") + 1] == "1"
+    assert commands[0][commands[0].index("--geometric-iters") + 1] == "3"
+    assert commands[0][commands[0].index("--number-views-fuse") + 1] == "3"
+
+
+def test_config_rejects_nested_output_and_invalid_values(tmp_path):
+    images = tmp_path / "images"
+    images.mkdir()
+    config = Config(images, tmp_path / "result")
+    config.validate()
+    for invalid in (
+        replace(config, output=images / "output"),
+        replace(config, output=tmp_path),
+        replace(config, ratio=1),
+        replace(config, dense_size=1),
+        replace(config, min_registered_fraction=0),
+        replace(config, backend="vulkan", dense_backend="cuda"),
+        replace(config, restart_from="texture"),
+    ):
+        with pytest.raises(ValueError):
+            invalid.validate()
+
+
+def test_resume_checks_artifact_integrity(tmp_path):
+    with workspace_lock(tmp_path):
+        workspace = Workspace(tmp_path, {"test": 1}, False)
+
+        def action(folder):
+            (folder / "data.bin").write_bytes(b"original")
+            return {"value": 42}
+
+        assert workspace.stage("step", action) == {"value": 42}
+        resumed = Workspace(tmp_path, {"test": 1}, True)
+        assert resumed.stage("step", lambda _: pytest.fail("reran completed stage")) == {
+            "value": 42
+        }
+        artifact = next(tmp_path.rglob("data.bin"))
+        artifact.write_bytes(b"modified")
+        with pytest.raises(RuntimeError, match="changed"):
+            resumed.stage("step", action)
+        with pytest.raises(ValueError, match="changed"):
+            Workspace(tmp_path, {"test": 2}, True)
+
+
+def test_failed_stage_preserves_previous_attempt(tmp_path):
+    with workspace_lock(tmp_path):
+        workspace = Workspace(tmp_path, {}, False)
+
+        def fail(folder):
+            (folder / "partial.bin").write_bytes(b"diagnostic")
+            raise RuntimeError("expected failure")
+
+        with pytest.raises(RuntimeError):
+            workspace.stage("step", fail)
+        workspace.stage("step", lambda _: {"success": True})
+        assert next(tmp_path.rglob("partial.bin")).read_bytes() == b"diagnostic"
+        assert len(list((tmp_path / "work/step").iterdir())) == 2
+
+
+def test_restart_preserves_history_and_reuses_upstream(tmp_path):
+    with workspace_lock(tmp_path):
+        workspace = Workspace(tmp_path, {}, False)
+
+        def action(folder):
+            (folder / "result.bin").write_bytes(b"original")
+            return {"folder": str(folder)}
+
+        upstream = workspace.stage("10_refine", action)
+        texture = workspace.stage("11_texture", action)
+        workspace.stage("12_export", action)
+        workspace.restart_from("11_texture")
+        assert workspace.stage("10_refine", lambda _: pytest.fail("reran refinement")) == upstream
+        assert workspace.stage("11_texture", action) != texture
+        assert Path(texture["folder"], "result.bin").read_bytes() == b"original"
+        assert "12_export" not in workspace.manifest["stages"]
+        assert "12_export" in workspace.manifest["history"][0]["stages"]
+        assert Config(tmp_path, tmp_path, resume=True, restart_from="texture").signature() == (
+            Config(tmp_path, tmp_path).signature()
+        )
+
+
+def test_workspace_lock_blocks_second_writer(tmp_path):
+    with workspace_lock(tmp_path), pytest.raises(RuntimeError, match="Another"):
+        with workspace_lock(tmp_path):
+            pass
+
+
+def test_exif_rotation_and_source_preservation(tmp_path):
+    source = tmp_path / "input"
+    source.mkdir()
+    for index in range(3):
+        image = Image.new("RGB", (120, 80), (20, index * 50, 80))
+        exif = Image.Exif()
+        exif[274] = 6
+        image.save(source / f"image {index}.jpg", exif=exif)
+    records = inventory(source)
+    output = tmp_path / "prepared"
+    output.mkdir()
+    result = prepare(source, records, output, True)
+    mapping = json.loads(Path(result["image_map"]).read_text())
+    assert len(mapping) == 3
+    assert mapping[0]["prepared_size"] == [80, 120]
+    assert inventory(source) == records
+    with Image.open(Path(result["images"]) / mapping[0]["name"]) as image:
+        assert image.getexif()[274] == 1
+
+
+def test_archive_traversal_rejected(tmp_path):
+    with pytest.raises(RuntimeError):
+        validate_archive_path(tmp_path, "../../escape.txt")

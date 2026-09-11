@@ -1,0 +1,48 @@
+# Python environments and generated files
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Dependency caches and reconstruction engines
+.cache/
+.tools/
+
+# Test and analysis output
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# Input photographs, reconstruction output, and logs
+data/
+photos/
+runs/
+*.log
+
+# Personal environment and editor configuration
+.env
+.env.*
+!.env.example
+!.env.template
+.codex/
+.agents/
+.serena/
+.idea/
+.vscode/
+*.code-workspace
+
+# Credentials and operating-system files
+*.pem
+*.key
+*.p12
+*.pfx
+Thumbs.db
+Desktop.ini
+.DS_Store
