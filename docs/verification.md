@@ -16,8 +16,26 @@ $env:RECON_TEST_BACKEND = 'vulkan'
 Remove-Item Env:RECON_TEST_BACKEND
 ```
 
-现有测试覆盖分块匹配与 NumPy float64 参考结果的比较、数据库隔离、文件锁、
-续跑完整性、失败与重跑产物保留，以及 OBJ 纹理依赖和 GLB 导出。
+现有测试覆盖分块与缓存匹配相对 NumPy float64 参考结果的一致性、缓存容量、
+重复照片、数据库隔离、文件锁、参数调整后的阶段复用，以及失败报告和产物保留。
+配对测试覆盖环绕、跨圈、非相邻相似照片和几何连接补算。断点测试使用真实 COLMAP
+数据库，模拟中断、旧记录导入、阈值调整和单条断点损坏。
+导出测试包含多材质场景、有效但错误的 UV、纹理交换、材质参数变化与纹理像素损坏。
+
+## AMD 显卡匹配测速
+
+```powershell
+.\.venv\Scripts\python.exe scripts\benchmark_matching.py --backend vulkan --features 9237 --tiles 128 256 512 1024
+```
+
+脚本比较相同的两组已上传描述子，每组的顺序经过随机置换。先预热，再校验每个
+特征的对应关系并比较耗时中位数。多显卡主机可以用 `--gpu-index` 选择设备。
+实际重建仍需计入照片配对、数据读取、几何验证等耗时。
+
+对超过 48 张照片的数据集，使用默认窗口和 `--pairing auto` 运行，在匹配过程中
+中断并使用相同参数加 `--resume` 续跑。核对进度和报告的 `reused_pairs`。
+对照全量重建时，保持其余参数不变，使用 `--pairing exhaustive --resume` 补算。
+在 `manifest.json` 的历史记录中查看上一轮报告，对比注册照片、误差和网格覆盖。
 
 ## 完整重建
 
@@ -29,8 +47,9 @@ Remove-Item Env:RECON_TEST_BACKEND
 .\scripts\reconstruct.ps1 run --images .\data\SceauxCastle\images --output .\runs\demo --backend vulkan --quality high --single-camera
 ```
 
-已有样例时直接使用现有照片。重建输出使用新的空目录；继续相同输入与参数的运行时，
-在原命令后添加 `--resume`，核验并复用已完成的阶段。
+已有样例时直接使用现有照片。重建输出使用新的空目录；继续相同输入的运行时，
+在原命令后添加 `--resume`，核验并复用已完成的阶段。调整影响结果的参数时，
+从相应阶段及后续阶段重算；仅调整线程数、分块或缓存预算时复用已完成结果。
 
 完成后检查 `runs/demo/report.json` 和 `manifest.json`：
 

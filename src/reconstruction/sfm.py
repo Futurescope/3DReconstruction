@@ -1,10 +1,14 @@
 import json
 import logging
 import shutil
+import time
+from contextlib import closing
 from pathlib import Path
 
 import pycolmap
 
+from reconstruction.checkpoints import MIN_MATCHES, PairCheckpoints
+from reconstruction.pairing import candidate_pairs, connection_gaps, pairs, resolve_pairing
 from reconstruction.workspace import write_json
 
 LOG = logging.getLogger(__name__)
@@ -42,46 +46,92 @@ def extract(spec, folder):
     return {"database": str(database), "features_per_image": statistics}
 
 
-def pairs(images, pairing, overlap):
-    for i, first in enumerate(images):
-        stop = len(images) if pairing == "exhaustive" else min(len(images), i + overlap + 1)
-        for j in range(i + 1, stop):
-            yield first, images[j]
+def _matching_plan(images, spec, db, checkpoints):
+    n = len(images)
+    overlap = spec["overlap"]
+    mode = resolve_pairing(spec["pairing"], n, overlap)
+    if mode != "hybrid":
+        width = n - 1 if mode == "exhaustive" else min(n - 1, overlap)
+        total = width * n - width * (width + 1) // 2
+        return mode, total, pairs(images, mode, overlap)
+    candidates = candidate_pairs(
+        images, mode, overlap, db.read_descriptors, spec.get("ring_size", 0), spec.get("gaps")
+    )
+    indices = sorted(set(candidates).union(checkpoints.accepted_pairs(images)))
+    return mode, len(indices), ((images[i], images[j]) for i, j in indices)
 
 
 def match(spec, folder):
-    from reconstruction.matching import Matcher, initialize
+    from reconstruction.matching import DescriptorCache, Matcher, initialize
 
     initialize(spec["backend"], spec["gpu_index"], Path(spec["cache"]))
     matcher = Matcher(spec["tile_size"], spec["ratio"], spec["max_distance"])
     database = folder / "matches.db"
     shutil.copy2(spec["database"], database)
-    count = 0
-    total_matches = 0
+    count = total_matches = reused = 0
     pairs_path = folder / "pairs.txt"
-    with pycolmap.Database.open(str(database)) as db, pairs_path.open("w", encoding="utf-8") as out:
+    with (
+        pycolmap.Database.open(str(database)) as db,
+        pairs_path.open("w", encoding="utf-8") as out,
+        closing(PairCheckpoints(folder, spec)) as checkpoints,
+    ):
+        cache = DescriptorCache(db.read_descriptors, spec.get("descriptor_cache_mb", 128) * 1024**2)
         images = sorted(db.read_all_images(), key=lambda image: image.name)
-        for first, second in pairs(images, spec["pairing"], spec["overlap"]):
-            matches = matcher.match(
-                db.read_descriptors(first.image_id),
-                db.read_descriptors(second.image_id),
-            )
-            if len(matches) >= 15:
-                db.write_matches(first.image_id, second.image_id, matches)
+        checkpoints.import_legacy(folder, spec, images)
+        mode, total, plan = _matching_plan(images, spec, db, checkpoints)
+        full = len(images) * (len(images) - 1) // 2
+        LOG.info("Matching %d/%d image pairs (%s)", total, full, mode)
+        last_update = 0
+        for done, (first, second) in enumerate(plan, 1):
+            a, b = first.image_id, second.image_id
+            entry = checkpoints.get(a, b)
+            if entry is None:
+                matches = matcher.match(cache.get(a), cache.get(b))
+                n = len(matches)
+                checkpoints.put(a, b, n, matches)
+            else:
+                n, matches = entry
+                reused += 1
+            if n >= MIN_MATCHES:
+                db.write_matches(a, b, matches)
                 out.write(f"{first.name} {second.name}\n")
                 count += 1
-                total_matches += len(matches)
-            LOG.info("%s <-> %s: %d matches", first.name, second.name, len(matches))
-    if count == 0:
+                total_matches += n
+            LOG.info("%s <-> %s: %d matches", first.name, second.name, n)
+            now = time.monotonic()
+            if done == total or now - last_update >= 5:
+                try:
+                    write_json(
+                        folder / "progress.json",
+                        {
+                            "completed": done,
+                            "total": total,
+                            "reused": reused,
+                            "matched": count,
+                        },
+                    )
+                except PermissionError:
+                    # Windows can briefly keep the previous progress file open.
+                    LOG.debug("Progress display busy. Will retry on next update.")
+                last_update = now
+    can_expand = mode == "hybrid" and total < full and not spec.get("gaps")
+    if count == 0 and not can_expand:
         raise RuntimeError(
             "No image pair has sufficient matches; check overlap, focus and exposure"
         )
     return {
         "database": str(database),
         "pairs": str(pairs_path),
+        "pairing_used": mode,
+        "total_pairs": total,
+        "possible_pairs": full,
+        "reused_pairs": reused,
+        "can_expand": can_expand,
+        "expanded": bool(spec.get("gaps")),
         "matched_pairs": count,
         "raw_matches": total_matches,
         "backend": spec["backend"],
+        "descriptor_cache": cache.statistics(),
     }
 
 
@@ -93,13 +143,23 @@ def verify(spec, folder):
     options.ransac.confidence = 0.9999
     options.ransac.max_num_trials = 50000
     options.ransac.random_seed = 42
-    pycolmap.verify_matches(str(database), spec["pairs"], options)
+    if spec["matched_pairs"]:
+        pycolmap.verify_matches(str(database), spec["pairs"], options)
+    gaps = None
     with pycolmap.Database.open(str(database)) as db:
-        _, geometries = db.read_two_view_geometries()
-        count = sum(len(geometry.inlier_matches) >= 15 for geometry in geometries)
-    if count == 0:
+        pair_ids, geometries = db.read_two_view_geometries()
+        edges = [
+            pycolmap.pair_id_to_image_pair(pair_id)
+            for pair_id, geometry in zip(pair_ids, geometries, strict=True)
+            if len(geometry.inlier_matches) >= MIN_MATCHES
+        ]
+        count = len(edges)
+        if spec.get("can_expand"):
+            images = sorted(db.read_all_images(), key=lambda image: image.name)
+            gaps = connection_gaps(images, edges)
+    if count == 0 and gaps is None:
         raise RuntimeError("Geometric verification rejected all image pairs")
-    return {"database": str(database), "verified_pairs": count}
+    return {"database": str(database), "verified_pairs": count, "gaps": gaps}
 
 
 def reconstruct(spec, folder):
@@ -152,10 +212,13 @@ def reconstruct(spec, folder):
     if model.num_reg_images() < 3 or model.num_points3D() < 50:
         raise RuntimeError(f"Insufficient geometry: {statistics}")
     if statistics["registered_fraction"] < spec["min_registered_fraction"]:
+        hint = ""
+        if spec.get("remaining_pairs"):
+            hint = " Try --pairing exhaustive --resume to check remaining pairs."
         raise RuntimeError(
             f"Registered {model.num_reg_images()}/{spec['image_count']} images. "
-            f"See {folder / 'sfm-quality.json'}. Improve overlap or explicitly adjust "
-            "--min-registered-fraction in a new run."
+            f"See {folder / 'sfm-quality.json'}.{hint} Improve overlap or explicitly adjust "
+            "--min-registered-fraction with --resume."
         )
     return {"model": str(selected), "statistics": statistics}
 

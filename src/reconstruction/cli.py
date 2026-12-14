@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 from reconstruction.config import PRESETS, Config
+from reconstruction.pairing import PAIRING_MODES
 
 
 def parser():
@@ -35,17 +36,38 @@ def parser():
     run.add_argument("--gpu-index", type=int, default=0)
     run.add_argument("--threads", type=int, default=0, help="0: at most 8 CPU threads")
     run.add_argument("--tile-size", type=int, default=256)
+    run.add_argument(
+        "--descriptor-cache-mb",
+        type=int,
+        default=128,
+        help="Memory budget for cached host/device descriptors; 0 disables caching",
+    )
     run.add_argument("--ratio", type=float, default=0.8)
     run.add_argument("--max-distance", type=float, default=0.7)
     run.add_argument("--min-registered-fraction", type=float, default=0.8)
     run.add_argument("--camera-model", default="SIMPLE_RADIAL")
     run.add_argument("--single-camera", action="store_true")
     run.add_argument("--camera-params", default="", help="Known COLMAP camera intrinsics")
-    run.add_argument("--pairing", choices=["exhaustive", "sequential"], default="exhaustive")
-    run.add_argument("--overlap", type=int, default=15, help="Sequential matching window")
+    run.add_argument(
+        "--pairing",
+        choices=PAIRING_MODES,
+        default="auto",
+        help="Auto uses exhaustive search for small sets and hybrid retrieval for larger sets",
+    )
+    run.add_argument("--overlap", type=int, default=15, help="Number of adjacent views to match")
+    run.add_argument(
+        "--ring-size",
+        type=int,
+        default=0,
+        help="Images per ordered capture ring, for auto/hybrid (0: unknown)",
+    )
     run.add_argument("--dense-size", type=int, help="Override maximum depth-map image dimension")
     run.add_argument("--max-features", type=int, help="Override feature count per image")
-    run.add_argument("--resume", action="store_true", help="Resume an identical run")
+    run.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume the same input photos; rerun stages affected by changed settings",
+    )
     run.add_argument(
         "--restart-from",
         choices=["depth", "refine", "texture", "export"],

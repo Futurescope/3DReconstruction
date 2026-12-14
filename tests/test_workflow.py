@@ -1,4 +1,5 @@
 import json
+import shutil
 from dataclasses import replace
 from pathlib import Path
 
@@ -69,6 +70,7 @@ def test_config_rejects_nested_output_and_invalid_values(tmp_path):
         replace(config, min_registered_fraction=0),
         replace(config, backend="vulkan", dense_backend="cuda"),
         replace(config, restart_from="texture"),
+        replace(config, descriptor_cache_mb=-1),
     ):
         with pytest.raises(ValueError):
             invalid.validate()
@@ -161,3 +163,14 @@ def test_exif_rotation_and_source_preservation(tmp_path):
 def test_archive_traversal_rejected(tmp_path):
     with pytest.raises(RuntimeError):
         validate_archive_path(tmp_path, "../../escape.txt")
+
+
+def test_duplicate_photos_fail_with_source_names(tmp_path):
+    original = tmp_path / "original.png"
+    Image.new("RGB", (64, 64), (20, 80, 120)).save(original)
+    shutil.copy2(original, tmp_path / "copy.png")
+    shutil.copy2(original, tmp_path / "third.png")
+    with pytest.raises(ValueError, match="Duplicate photographs") as error:
+        inventory(tmp_path)
+    assert "original.png" in str(error.value)
+    assert "copy.png" in str(error.value)

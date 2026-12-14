@@ -20,6 +20,25 @@ def write_json(path, value):
     temporary.replace(path)
 
 
+def record_failure(root, error, stage):
+    report = Path(root) / "report.json"
+    result = {
+        "status": "failed",
+        "stage": stage,
+        "error": str(error) or type(error).__name__,
+    }
+    if report.is_file():
+        previous = json.loads(report.read_text(encoding="utf-8"))
+        successful = (
+            previous
+            if previous.get("status") == "complete"
+            else (previous.get("last_successful_report"))
+        )
+        if successful:
+            result["last_successful_report"] = successful
+    write_json(report, result)
+
+
 @contextmanager
 def workspace_lock(root):
     root.mkdir(parents=True, exist_ok=True)
@@ -49,33 +68,90 @@ def workspace_lock(root):
 
 
 class Workspace:
-    def __init__(self, root, signature, resume):
+    def __init__(self, root, signature, resume, stage_settings=None, restart_from=None):
         self.root = Path(root).resolve()
         self.path = self.root / "manifest.json"
+        self.current_stage = None
         if self.path.exists():
             if not resume:
                 raise ValueError("Output already contains a run; choose a new folder or --resume")
             self.manifest = json.loads(self.path.read_text(encoding="utf-8"))
-            if self.manifest["signature"] != signature:
-                raise ValueError(
-                    "Inputs, configuration or engines changed; choose a new output folder"
-                )
+            previous = self.manifest["signature"]
+            previous_settings = self.manifest.get("stage_settings")
+            if previous != signature:
+                compatible = False
+                if stage_settings is not None and "config" in previous and "config" in signature:
+                    resources = {"threads", "tile_size"}
+                    old_settings = {
+                        key: value
+                        for key, value in previous["config"].items()
+                        if key not in resources
+                    }
+                    new_settings = {
+                        key: value
+                        for key, value in signature["config"].items()
+                        if key not in resources
+                    }
+                    compatible = {**previous, "config": old_settings} == {
+                        **signature,
+                        "config": new_settings,
+                    }
+                if stage_settings is None or (previous_settings is None and compatible is False):
+                    raise ValueError(
+                        "Run settings changed; resume with the original parameters "
+                        "or choose a new output folder"
+                    )
+                adjustable = {"config", "matching_backend", "dense_backend", "engines"}
+                identity = {key: value for key, value in signature.items() if key not in adjustable}
+                old_identity = {
+                    key: value for key, value in previous.items() if key not in adjustable
+                }
+                if identity != old_identity:
+                    raise ValueError(
+                        "Inputs or project version changed; choose a new output folder"
+                    )
+            changed = []
+            if stage_settings is not None and previous_settings is not None:
+                changed = [
+                    name
+                    for name, value in stage_settings.items()
+                    if previous_settings.get(name) != value
+                ]
+            if restart_from:
+                if restart_from not in self.manifest["stages"]:
+                    raise ValueError(f"Stage has no previous attempt: {restart_from}")
+                changed.append(restart_from)
+            if changed:
+                self._archive_from(min(changed))
         else:
+            if resume:
+                raise ValueError("--resume requires an existing manifest.json")
             existing = [p for p in self.root.iterdir() if p.name != ".run.lock"]
             if existing:
                 raise ValueError("Output must be empty for a new reconstruction")
             self.manifest = {"schema": 1, "signature": signature, "stages": {}}
-            self.save()
+        self.manifest["signature"] = signature
+        if stage_settings is not None:
+            self.manifest.update(schema=2, stage_settings=stage_settings)
+        self.save()
 
     def save(self):
         write_json(self.path, self.manifest)
 
     def restart_from(self, name):
-        stages = self.manifest["stages"]
-        if name not in stages:
+        if name not in self.manifest["stages"]:
             raise ValueError(f"Stage has no previous attempt: {name}")
+        self._archive_from(name)
+
+    def _archive_from(self, name):
+        stages = self.manifest["stages"]
         replaced = {key: value for key, value in stages.items() if key >= name}
-        history = {"restart_from": name, "stages": replaced}
+        history = {
+            "restart_from": name,
+            "stages": replaced,
+            "signature": self.manifest["signature"],
+            "stage_settings": self.manifest.get("stage_settings"),
+        }
         report = self.root / "report.json"
         if report.exists():
             history["report"] = json.loads(report.read_text(encoding="utf-8"))
@@ -86,7 +162,28 @@ class Workspace:
         write_json(report, {"status": "in_progress", "restart_from": name})
         LOG.info("Restart from %s; previous attempts retained in manifest history", name)
 
+    @contextmanager
+    def execution(self):
+        report = self.root / "report.json"
+        if report.is_file():
+            previous = json.loads(report.read_text(encoding="utf-8"))
+            successful = (
+                previous
+                if previous.get("status") == "complete"
+                else (previous.get("last_successful_report"))
+            )
+            if successful:
+                self.manifest["last_successful_report"] = successful
+                self.save()
+        write_json(report, {"status": "in_progress"})
+        try:
+            yield
+        except BaseException as error:
+            record_failure(self.root, error, self.current_stage)
+            raise
+
     def stage(self, name, action):
+        self.current_stage = name
         previous = self.manifest["stages"].get(name)
         if previous and previous["status"] == "complete":
             for item in previous["artifacts"]:
@@ -145,7 +242,19 @@ def run_logged(command, cwd, log_file):
                     code = child.wait(timeout=20)
                     break
                 except subprocess.TimeoutExpired:
-                    LOG.info("Running %s; log: %s", Path(command[0]).name, log_file)
+                    progress = Path(cwd) / "progress.json"
+                    if progress.is_file():
+                        state = json.loads(progress.read_text(encoding="utf-8"))
+                        LOG.info(
+                            "Matching %d/%d pairs (%.1f%%), reused %d, accepted %d",
+                            state["completed"],
+                            state["total"],
+                            100 * state["completed"] / state["total"],
+                            state["reused"],
+                            state["matched"],
+                        )
+                    else:
+                        LOG.info("Running %s; log: %s", Path(command[0]).name, log_file)
         except BaseException:
             child.terminate()
             try:

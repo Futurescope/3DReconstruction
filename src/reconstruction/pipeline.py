@@ -17,7 +17,13 @@ from reconstruction.engine import (
     tools_root,
 )
 from reconstruction.images import inventory, prepare
-from reconstruction.workspace import Workspace, run_logged, workspace_lock, write_json
+from reconstruction.workspace import (
+    Workspace,
+    record_failure,
+    run_logged,
+    workspace_lock,
+    write_json,
+)
 
 LOG = logging.getLogger(__name__)
 
@@ -86,44 +92,55 @@ def preflight(backend, gpu_index, dense_requested, explicit_bin):
 def run(config: Config):
     config.validate()
     source, output = config.images.resolve(), config.output.resolve()
-    LOG.info("Validating input photographs")
-    records = inventory(source)
-    probe, dense_backend, binary_dir, info = preflight(
-        config.backend,
-        config.gpu_index,
-        config.dense_backend,
-        config.openmvs_bin,
-    )
-    backend = probe["backend"]
-    LOG.info(
-        "Feature matching: %s; depth estimation and mesh refinement: %s", backend, dense_backend
-    )
-    signature = {
-        "project_version": __version__,
-        "config": config.signature(),
-        "inputs": records,
-        "matching_backend": backend,
-        "dense_backend": dense_backend,
-        "engines": info,
-    }
+    if config.resume and (output / "manifest.json").is_file() is False:
+        raise ValueError("--resume requires an existing manifest.json")
     with workspace_lock(output):
-        workspace = Workspace(output, signature, config.resume)
-        if config.restart_from:
-            workspace.restart_from(
-                {
-                    "depth": "08_depth",
-                    "refine": "10_refine",
-                    "texture": "11_texture",
-                    "export": "12_export",
-                }[config.restart_from]
+        try:
+            LOG.info("Validating input photographs")
+            records = inventory(source)
+            probe, dense_backend, binary_dir, info = preflight(
+                config.backend,
+                config.gpu_index,
+                config.dense_backend,
+                config.openmvs_bin,
             )
+        except BaseException as error:
+            if config.resume:
+                record_failure(output, error, "preflight")
+            raise
+        backend = probe["backend"]
+        LOG.info(
+            "Feature matching: %s; depth estimation and mesh refinement: %s", backend, dense_backend
+        )
+        signature = {
+            "project_version": __version__,
+            "config": config.signature(),
+            "inputs": records,
+            "matching_backend": backend,
+            "dense_backend": dense_backend,
+            "engines": info,
+        }
+        restart = {
+            "depth": "08_depth",
+            "refine": "10_refine",
+            "texture": "11_texture",
+            "export": "12_export",
+        }.get(config.restart_from)
+        workspace = Workspace(
+            output,
+            signature,
+            config.resume,
+            stage_settings=config.stage_settings(backend, dense_backend, info),
+            restart_from=restart,
+        )
         handler = logging.FileHandler(output / "pipeline.log", encoding="utf-8")
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
         logging.getLogger().addHandler(handler)
         try:
-            return execute(
-                workspace, config, source, records, probe, dense_backend, binary_dir, info
-            )
+            with workspace.execution():
+                return execute(
+                    workspace, config, source, records, probe, dense_backend, binary_dir, info
+                )
         finally:
             logging.getLogger().removeHandler(handler)
             handler.close()
@@ -148,25 +165,34 @@ def execute(workspace, config, source, records, probe, dense_backend, binary_dir
         "backend": probe["backend"],
         "cache": str(cache_root() / "taichi"),
         "threads": config.threads or min(os.cpu_count() or 1, 8),
+        "descriptor_cache_mb": config.descriptor_cache_mb,
     }
     features = stage("02_features", lambda folder: worker("features", spec, folder))
-    matches = stage(
-        "03_matching",
-        lambda folder: worker(
-            "matching",
-            {**spec, **features},
-            folder,
-        ),
+
+    def match_and_verify(gaps):
+        request = {**spec, **features, "checkpoint_format": 1, "gaps": gaps}
+        matched = stage("03_matching", lambda folder: worker("matching", request, folder))
+        checked = stage(
+            "04_verification",
+            lambda folder: worker("verification", {**spec, **matched}, folder),
+        )
+        return matched, checked
+
+    matches, verified = match_and_verify(None)
+    if verified.get("gaps"):
+        gaps = verified["gaps"]
+        LOG.info(
+            "Expanding verified graph: %d weak views, %d connected components",
+            len(gaps["weak"]),
+            len(set(gaps["components"])),
+        )
+        workspace.restart_from("03_matching")
+        matches, verified = match_and_verify(gaps)
+    remaining = matches.get("possible_pairs", 0) - matches.get("total_pairs", 0)
+    sparse = stage(
+        "05_sfm",
+        lambda folder: worker("sfm", {**spec, **verified, "remaining_pairs": remaining}, folder),
     )
-    verified = stage(
-        "04_verification",
-        lambda folder: worker(
-            "verification",
-            {**spec, **matches},
-            folder,
-        ),
-    )
-    sparse = stage("05_sfm", lambda folder: worker("sfm", {**spec, **verified}, folder))
     undistorted = stage(
         "06_undistort",
         lambda folder: worker(
@@ -231,6 +257,22 @@ def execute(workspace, config, source, records, probe, dense_backend, binary_dir
         "version": __version__,
         "status": "complete",
         "matching_backend": probe["backend"],
+        "matching": {
+            **{
+                key: matches[key]
+                for key in (
+                    "pairing_used",
+                    "total_pairs",
+                    "possible_pairs",
+                    "matched_pairs",
+                    "reused_pairs",
+                    "raw_matches",
+                    "expanded",
+                )
+                if key in matches
+            },
+            "verified_pairs": verified["verified_pairs"],
+        },
         "dense_backend": dense_backend,
         "backend_probe": probe,
         "quality": config.quality,

@@ -12,6 +12,7 @@ EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp"}
 def inventory(folder):
     folder = Path(folder).resolve()
     result = []
+    hashes = {}
     for path in sorted(folder.rglob("*")):
         if path.is_file() and path.suffix.lower() in EXTENSIONS:
             with Image.open(path) as image:
@@ -21,10 +22,17 @@ def inventory(folder):
                     raise ValueError(f"Image is too small: {path}")
                 width, height = image.size
                 image.verify()
+            digest = sha256(path)
+            if digest in hashes:
+                raise ValueError(
+                    f"Duplicate photographs: {hashes[digest]} and {path.relative_to(folder)}. "
+                    "Supply distinct overlapping views."
+                )
+            hashes[digest] = str(path.relative_to(folder))
             result.append(
                 {
                     "source": str(path.relative_to(folder)),
-                    "sha256": sha256(path),
+                    "sha256": digest,
                     "width": width,
                     "height": height,
                 }
