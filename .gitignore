@@ -24,6 +24,7 @@ coverage.xml
 data/
 photos/
 runs/
+/downloads/
 *.log
 
 # Personal environment and editor configuration

@@ -173,6 +173,32 @@ AMD 显卡使用 `--backend vulkan`。可先在本机运行以下可选测速，
 - 多个独立场景：报告列出所有稀疏模型，选择照片最多的模型继续，并检查默认 80% 注册阈值。
 - 显式 CUDA 配置需要 CUDA 版 OpenMVS；`doctor` 会检查，运行时核对设备初始化日志。
 
+## 远程分发与进度查询
+
+本机使用 OpenSSH 的 `ssh` 和 `scp`，目标 Windows 主机需支持非交互式 SSH 登录和
+PowerShell。以下命令在本地项目根目录执行，将示例主机和路径换成实际值。
+
+```powershell
+$target = 'user@workstation'
+$job = 'E:/reconstruction/job01'
+.\.venv\Scripts\python.exe .\scripts\remote_ops.py deploy $target $job --with-cpu-engine
+```
+
+`deploy` 创建新的任务目录，校验压缩包 SHA-256 后解压到 `project/`。已有目录会触发
+错误。默认仅分发重建源码、项目说明、依赖清单和安装运行脚本。加上 `--with-cpu-engine`
+会一并上传本机已安装的 OpenMVS CPU 引擎。照片由目标主机提供。
+
+在远端 `project/` 下执行 `.\scripts\setup.ps1`，按上文运行重建，并将 `--output`
+设为任务目录下的 `result`。生成 `report.json` 后，在本机查询该输出目录。
+
+```powershell
+.\.venv\Scripts\python.exe .\scripts\remote_ops.py status $target "$job/result" --tail 5
+.\.venv\Scripts\python.exe .\scripts\remote_ops.py status $target "$job/result" --watch 30
+```
+
+`status` 显示状态、最近的流水线日志和已导出的模型路径。`--watch 30` 每 30 秒查询一次，
+任务完成或失败时退出，失败时返回非零退出码。按 Ctrl+C 可结束本地监控，远端任务继续运行。
+
 ## 示例验证
 
 ```powershell
