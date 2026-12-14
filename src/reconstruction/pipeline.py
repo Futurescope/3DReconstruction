@@ -7,13 +7,14 @@ import uuid
 from pathlib import Path
 
 from reconstruction import __version__
-from reconstruction.artifacts import export_mesh
 from reconstruction.config import Config
 from reconstruction.engine import (
     dense_commands,
     engine_info,
     executable,
+    ply_face_count,
     resolve_engine,
+    simplify_command,
     tools_root,
 )
 from reconstruction.images import inventory, prepare
@@ -32,6 +33,10 @@ def cache_root():
     return tools_root().parent / ".cache" / "reconstruction"
 
 
+def process_options(spec):
+    return {key: spec.get(key, 0) for key in ("threads", "memory_limit_mb", "min_free_disk_gb")}
+
+
 def worker(action, spec, folder):
     request = folder / "request.json"
     write_json(request, {**spec, "action": action, "folder": str(folder)})
@@ -39,6 +44,8 @@ def worker(action, spec, folder):
         [sys.executable, "-m", "reconstruction._worker", str(request)],
         folder,
         folder / "process.log",
+        stage="12_export" if action == "export" else None,
+        **process_options(spec),
     )
     return json.loads((folder / "result.json").read_text(encoding="utf-8"))
 
@@ -146,6 +153,40 @@ def run(config: Config):
             handler.close()
 
 
+def prepare_texture_mesh(folder, refined, target, binary_dir, options):
+    original = Path(refined["surface"])
+    source_faces = ply_face_count(original)
+    scene, surface = Path(refined["scene"]), original
+    faces = source_faces
+    if 0 < target < source_faces:
+        scene = folder / "texture_mesh.mvs"
+        surface = folder / "texture_mesh.ply"
+        LOG.info("Simplifying a copy for texturing: %d -> %d faces", source_faces, target)
+        command = simplify_command(
+            binary_dir, refined["scene"], original, scene, target, options["threads"]
+        )
+        run_logged(command, folder, folder / "process.log", stage="10_texture_mesh", **options)
+        require_files(scene, surface)
+        faces = ply_face_count(surface)
+        if faces > target:
+            raise RuntimeError(
+                f"Texture mesh has {faces} faces, exceeding --max-faces {target}. "
+                "Check the simplification log before texturing."
+            )
+    else:
+        LOG.info("Using full refined mesh for texturing: %d faces", source_faces)
+    result = {
+        "scene": str(scene),
+        "surface": str(surface),
+        "source_faces": source_faces,
+        "max_faces": target,
+        "faces": faces,
+        "reduced": faces < source_faces,
+    }
+    write_json(folder / "texture-mesh.json", result)
+    return result
+
+
 def execute(workspace, config, source, records, probe, dense_backend, binary_dir, info):
     stage = workspace.stage
     prepared = stage(
@@ -165,8 +206,23 @@ def execute(workspace, config, source, records, probe, dense_backend, binary_dir
         "backend": probe["backend"],
         "cache": str(cache_root() / "taichi"),
         "threads": config.threads or min(os.cpu_count() or 1, 8),
-        "descriptor_cache_mb": config.descriptor_cache_mb,
     }
+    options = process_options(spec)
+    settings = spec["settings"]
+    if (
+        dense_backend == "cpu"
+        and len(records) >= 50
+        and settings["dense_size"] > 2400
+        and any(max(record["width"], record["height"]) > 2400 for record in records)
+        and workspace.manifest["stages"].get("08_depth", {}).get("status") != "complete"
+    ):
+        LOG.warning(
+            "CPU depth estimation for %d photos at up to %d px may take hours. "
+            "Use --dense-size 2400 to trade depth detail for speed. "
+            "Texture resolution is independent.",
+            len(records),
+            settings["dense_size"],
+        )
     features = stage("02_features", lambda folder: worker("features", spec, folder))
 
     def match_and_verify(gaps):
@@ -212,10 +268,12 @@ def execute(workspace, config, source, records, probe, dense_backend, binary_dir
             str(scene),
             "--image-folder",
             undistorted["images"],
+            "--max-threads",
+            str(spec["threads"]),
             "--archive-type",
             "1",
         ]
-        run_logged(command, folder, folder / "process.log")
+        run_logged(command, folder, folder / "process.log", stage="07_mvs_import", **options)
         require_files(scene)
         return {"scene": str(scene)}
 
@@ -224,23 +282,27 @@ def execute(workspace, config, source, records, probe, dense_backend, binary_dir
     names = ["08_depth", "09_mesh", "10_refine", "11_texture"]
     stems = ["dense", "mesh", "refined", "textured"]
 
-    def native_stage(index, folder):
+    def native_stage(index, folder, texture_scene=None):
         directories = completed_dirs + [folder] * (4 - index)
         command = dense_commands(
             binary_dir,
             Path(converted["scene"]),
             directories,
-            config.settings(),
+            settings,
             dense_backend,
             config.gpu_index,
             spec["threads"],
             cuda_capable=info["DensifyPointCloud"]["cuda_option"],
+            texture_scene=texture_scene,
         )[index]
         log = folder / "process.log"
-        run_logged(command, folder, log)
+        run_logged(command, folder, log, stage=names[index], **options)
         if index in {0, 2} and dense_backend == "cuda":
-            text = log.read_text(encoding="utf-8", errors="replace")
-            if re.search(r"CUDA device.*initialized", text, re.IGNORECASE) is None:
+            with log.open(encoding="utf-8", errors="replace") as stream:
+                initialized = any(
+                    re.search(r"CUDA device.*initialized", line, re.IGNORECASE) for line in stream
+                )
+            if not initialized:
                 raise RuntimeError(
                     f"CUDA execution was requested but device initialization is absent: {log}"
                 )
@@ -249,10 +311,21 @@ def execute(workspace, config, source, records, probe, dense_backend, binary_dir
         require_files(scene, surface)
         return {"folder": str(folder), "scene": str(scene), "surface": str(surface)}
 
-    for index, name in enumerate(names):
+    for index, name in enumerate(names[:3]):
         result = stage(name, lambda folder, index=index: native_stage(index, folder))
         completed_dirs.append(Path(result["folder"]))
-    exported = stage("12_export", lambda folder: export_mesh(Path(result["surface"]), folder))
+    refined = result
+    texture_mesh = stage(
+        "10_texture_mesh",
+        lambda folder: prepare_texture_mesh(
+            folder, refined, settings["max_faces"], binary_dir, options
+        ),
+    )
+    textured = stage("11_texture", lambda folder: native_stage(3, folder, texture_mesh["scene"]))
+    exported = stage(
+        "12_export",
+        lambda folder: worker("export", {**options, "obj": textured["surface"]}, folder),
+    )
     report = {
         "version": __version__,
         "status": "complete",
@@ -276,11 +349,19 @@ def execute(workspace, config, source, records, probe, dense_backend, binary_dir
         "dense_backend": dense_backend,
         "backend_probe": probe,
         "quality": config.quality,
-        "settings": config.settings(),
-        "texture_policy": "source colors; global and local seam leveling disabled",
+        "settings": settings,
+        "resources": options,
+        "texture_mesh": texture_mesh,
+        "texture_policy": f"source colors; seam leveling: {settings['seam_leveling']}",
         "sfm": sparse["statistics"],
         "mesh": exported["statistics"],
-        "outputs": {"obj": exported["obj"], "glb": exported["glb"]},
+        "outputs": {
+            "refined_ply": refined["surface"],
+            "refined_mvs": refined["scene"],
+            "texture_ply": texture_mesh["surface"],
+            "obj": exported["obj"],
+            "glb": exported["glb"],
+        },
         "stages_seconds": {
             name: item["seconds"] for name, item in workspace.manifest["stages"].items()
         },

@@ -11,6 +11,7 @@ This project invokes upstream software and preserves downloaded assets separatel
 | trimesh | https://github.com/mikedh/trimesh | MIT |
 | NumPy | https://github.com/numpy/numpy | BSD-3-Clause |
 | Pillow | https://github.com/python-pillow/Pillow | HPND |
+| psutil | https://github.com/giampaolo/psutil | BSD-3-Clause |
 | py7zr | https://github.com/miurahr/py7zr | LGPL-2.1-or-later |
 | Sceaux Castle sample photographs | https://github.com/openMVG/ImageDataset_SceauxCastle | Photographer: Copyright 2012 Pierre MOULON |
 

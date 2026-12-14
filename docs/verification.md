@@ -37,6 +37,47 @@ Remove-Item Env:RECON_TEST_BACKEND
 对照全量重建时，保持其余参数不变，使用 `--pairing exhaustive --resume` 补算。
 在 `manifest.json` 的历史记录中查看上一轮报告，对比注册照片、误差和网格覆盖。
 
+## AMD 主机从高精度网格续跑
+
+已有任务可从完成的 `10_refine` 继续。将下面两条路径换成原任务的输入和输出目录，
+保留原来的 OpenMVS 引擎。如果当时使用的是转换后的 PNG，继续指定该批 PNG。
+
+```powershell
+$images = '.\data\object'
+$run = '.\runs\object'
+$before = Get-Content (Join-Path $run 'manifest.json') -Raw | ConvertFrom-Json
+$before.stages.'10_refine'.status
+
+# 先用 200 万面和原分辨率纹理
+.\scripts\reconstruct.ps1 run --images $images --output $run --resume --max-faces 2000000 --texture-resolution-level 0 --texture-size 8192
+$after = Get-Content (Join-Path $run 'manifest.json') -Raw | ConvertFrom-Json
+$before.stages.'10_refine'.folder -eq $after.stages.'10_refine'.folder
+$report = Get-Content (Join-Path $run 'report.json') -Raw | ConvertFrom-Json
+$report.texture_mesh
+$report.outputs
+$report.stages_seconds
+```
+
+检查细化目录比较结果为 `True`，原件保留在 `outputs.refined_ply` 和 `outputs.refined_mvs`。
+`texture_mesh.faces` 应不超过 200 万，原件较小时直接复用。放大检查屋檐、细杆、
+窗框和轮廓是否丢失细节。想提高几何细节，可使用相同路径加 `--resume --max-faces 5000000`。
+只想比较纹理速度，可用 `--resume --texture-resolution-level 1`，核对
+`10_texture_mesh` 的目录保持不变，比较两次 `11_texture` 耗时和纹理清晰度。
+
+在另一个 PowerShell 窗口中，将 `$run` 设为同一输出路径，查看正在执行的阶段。
+
+```powershell
+$manifest = Get-Content (Join-Path $run 'manifest.json') -Raw | ConvertFrom-Json
+$manifest.stages.PSObject.Properties | Where-Object { $_.Value.status -eq 'running' } | ForEach-Object {
+    $file = Join-Path $run $_.Value.folder 'progress.json'
+    if (Test-Path -LiteralPath $file) { Get-Content -LiteralPath $file -Raw }
+}
+```
+
+原生进度中的 `phase`、`percent` 和 `eta_seconds` 描述当前步骤。结合 `cpu_percent`、
+`rss_mb`、`free_disk_gb` 和 `quiet_seconds` 判断是否有资源压力或日志长时间没有更新。
+调整资源限制后可以继续使用 `--resume`。中断的原生步骤从该步骤开头重试。
+
 ## 完整重建
 
 示例使用 OpenMVG 的 Sceaux Castle 照片，版权属于 Pierre MOULON（2012）。

@@ -6,7 +6,7 @@ from PIL import Image, ImageOps
 from reconstruction.engine import sha256
 from reconstruction.workspace import write_json
 
-EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp"}
+EXTENSIONS = {".jpg", ".jpeg", ".mpo", ".png", ".tif", ".tiff", ".webp"}
 
 
 def inventory(folder):
@@ -16,7 +16,12 @@ def inventory(folder):
     for path in sorted(folder.rglob("*")):
         if path.is_file() and path.suffix.lower() in EXTENSIONS:
             with Image.open(path) as image:
-                if getattr(image, "n_frames", 1) != 1:
+                frames = getattr(image, "n_frames", 1)
+                metadata = {}
+                if image.format == "MPO":
+                    image.seek(0)
+                    metadata = {"format": "MPO", "frame_count": frames, "selected_frame": 0}
+                elif frames != 1:
                     raise ValueError(f"Use a single-frame image: {path}")
                 if min(image.size) < 64:
                     raise ValueError(f"Image is too small: {path}")
@@ -35,6 +40,7 @@ def inventory(folder):
                     "sha256": digest,
                     "width": width,
                     "height": height,
+                    **metadata,
                 }
             )
     if len(result) < 3:
@@ -52,6 +58,8 @@ def prepare(folder, records, destination, single_camera):
         if sha256(source) != record["sha256"]:
             raise RuntimeError(f"Input changed during reconstruction: {source}")
         with Image.open(source) as original:
+            if "selected_frame" in record:
+                original.seek(record["selected_frame"])
             orientation = original.getexif().get(274, 1)
             if original.format == "JPEG" and original.mode == "RGB" and orientation == 1:
                 name = f"image_{index:06d}.jpg"
@@ -62,7 +70,7 @@ def prepare(folder, records, destination, single_camera):
                 name = f"image_{index:06d}.png"
                 exif = image.getexif()
                 exif[274] = 1
-                image.save(image_dir / name, exif=exif.tobytes())
+                image.save(image_dir / name, exif=exif.tobytes(), compress_level=1)
                 size = image.size
         dimensions.add(size)
         mapped.append({**record, "name": name, "prepared_size": list(size)})

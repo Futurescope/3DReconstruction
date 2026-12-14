@@ -176,6 +176,57 @@ def engine_info(binary_dir, log_dir):
     return result
 
 
+def ply_face_count(path):
+    """Read only the header, including for binary OpenMVS meshes."""
+    with Path(path).open("rb") as stream:
+        if stream.readline(16).strip() == b"ply":
+            faces = None
+            remaining = 65536
+            while remaining > 0:
+                line = stream.readline(remaining)
+                if not line:
+                    break
+                remaining -= len(line)
+                fields = line.split()
+                if fields[:2] == [b"element", b"face"]:
+                    if len(fields) != 3 or not fields[2].isdigit() or len(fields[2]) > 10:
+                        break
+                    faces = int(fields[2])
+                if fields == [b"end_header"]:
+                    if faces:
+                        return faces
+                    break
+    raise RuntimeError(f"Missing or invalid PLY face count: {path}")
+
+
+def simplify_command(binary_dir, scene, mesh, output, target, threads):
+    # A mesh file selects OpenMVS's cleanup path and skips surface reconstruction.
+    return [
+        executable(binary_dir, "ReconstructMesh"),
+        str(scene),
+        "--mesh-file",
+        str(mesh),
+        "-o",
+        str(output),
+        "--target-face-num",
+        str(target),
+        "--remove-spurious",
+        "0",
+        "--remove-spikes",
+        "0",
+        "--close-holes",
+        "0",
+        "--smooth",
+        "0",
+        "--crop-to-roi",
+        "0",
+        "--max-threads",
+        str(threads),
+        "--archive-type",
+        "1",
+    ]
+
+
 def dense_commands(
     binary_dir,
     scene,
@@ -185,12 +236,14 @@ def dense_commands(
     gpu_index,
     threads,
     cuda_capable=False,
+    texture_scene=None,
 ):
     dense_dir, mesh_dir, refine_dir, texture_dir = stage_dirs
     dense = dense_dir / "dense.mvs"
     mesh = mesh_dir / "mesh.mvs"
     refined = refine_dir / "refined.mvs"
     result = texture_dir / "textured.mvs"
+    seams = settings["seam_leveling"]
     common = ["--max-threads", str(threads), "--archive-type", "1"]
     cuda = []
     if dense_backend == "cuda":
@@ -261,19 +314,19 @@ def dense_commands(
         ],
         [
             executable(binary_dir, "TextureMesh"),
-            str(refined),
+            str(texture_scene or refined),
             "-o",
             str(result),
             "--export-type",
             "obj",
             "--resolution-level",
-            "0",
+            str(settings["texture_resolution_level"]),
             "--decimate",
             "1",
             "--global-seam-leveling",
-            "0",
+            "1" if seams in {"global", "both"} else "0",
             "--local-seam-leveling",
-            "0",
+            "1" if seams in {"local", "both"} else "0",
             "--virtual-face-images",
             str(settings["virtual_face_images"]),
             "--cost-smoothness-ratio",

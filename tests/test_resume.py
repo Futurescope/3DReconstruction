@@ -6,6 +6,7 @@ import pytest
 from PIL import Image
 
 from reconstruction import pipeline
+from reconstruction.cli import parser, run_config
 from reconstruction.config import Config
 from reconstruction.engine import PROGRAMS
 from reconstruction.workspace import Workspace, workspace_lock, write_json
@@ -81,7 +82,14 @@ def test_depth_resize_reuses_camera_solution_and_keeps_old_results(simulated_run
     calls.clear()
     pipeline.run(replace(config, resume=True, dense_size=1000))
     updated = manifest(config)
-    assert calls == ["08_depth", "09_mesh", "10_refine", "11_texture", "12_export"]
+    assert calls == [
+        "08_depth",
+        "09_mesh",
+        "10_refine",
+        "10_texture_mesh",
+        "11_texture",
+        "12_export",
+    ]
     for name in ("02_features", "03_matching", "05_sfm", "07_mvs_import"):
         assert updated["stages"][name] == original["stages"][name]
     assert updated["stages"]["08_depth"]["folder"] != original["stages"]["08_depth"]["folder"]
@@ -96,7 +104,17 @@ def test_resource_changes_reuse_completed_stages(simulated_run):
     pipeline.run(config)
     original = manifest(config)["stages"]
     calls.clear()
-    pipeline.run(replace(config, resume=True, threads=2, tile_size=16, descriptor_cache_mb=0))
+    pipeline.run(
+        replace(
+            config,
+            resume=True,
+            threads=2,
+            tile_size=16,
+            descriptor_cache_mb=0,
+            memory_limit_mb=8192,
+            min_free_disk_gb=5,
+        )
+    )
     assert calls == []
     assert manifest(config)["stages"] == original
 
@@ -108,6 +126,127 @@ def test_engine_change_restarts_its_first_consumer(simulated_run):
     engines["TextureMesh"]["sha256"] = "replacement engine"
     pipeline.run(replace(config, resume=True))
     assert calls == ["11_texture", "12_export"]
+
+
+def test_resume_texture_overrides_preserve_previous_capture_settings(simulated_run):
+    config, calls, _ = simulated_run
+    original = replace(
+        config,
+        quality="ultra",
+        dense_size=2600,
+        pairing="hybrid",
+        single_camera=True,
+        ring_size=12,
+        threads=4,
+        memory_limit_mb=8192,
+    )
+    pipeline.run(original)
+    before = manifest(config)
+
+    def resume(*options):
+        arguments = vars(
+            parser().parse_args(
+                [
+                    "run",
+                    "--images",
+                    str(config.images),
+                    "--output",
+                    str(config.output),
+                    "--resume",
+                    *options,
+                ]
+            )
+        )
+        arguments.pop("command")
+        calls.clear()
+        resumed = run_config(arguments)
+        pipeline.run(resumed)
+        return resumed
+
+    changed = resume("--max-faces", "2000000", "--restart-from", "texture")
+    assert changed == replace(original, resume=True, restart_from="texture", max_faces=2_000_000)
+    assert calls == ["10_texture_mesh", "11_texture", "12_export"]
+    reduced = manifest(config)["stages"]["10_texture_mesh"]
+    changed = resume(
+        "--texture-size=4096", "--texture-resolution-level", "1", "--seam-leveling", "both"
+    )
+    assert changed.max_faces == 2_000_000
+    assert calls == ["11_texture", "12_export"]
+    assert manifest(config)["stages"]["10_texture_mesh"] == reduced
+    resume("--texture-size", "4096")
+    assert calls == []
+    resume("--max-faces", "0")
+    assert calls == ["10_texture_mesh", "11_texture", "12_export"]
+    assert manifest(config)["stages"]["10_refine"] == before["stages"]["10_refine"]
+    resume("--no-single-camera")
+    assert calls[0] == "01_images"
+
+
+@pytest.mark.parametrize("schema", [1, 2])
+@pytest.mark.parametrize("had_attempt", [False, True])
+def test_pre_upgrade_refinement_can_resume_at_texture(simulated_run, schema, had_attempt):
+    config, calls, _ = simulated_run
+    pipeline.run(config)
+    previous = manifest(config)
+    previous["schema"] = schema
+    previous["stages"].pop("10_texture_mesh")
+    previous["stages"].pop("12_export")
+    if had_attempt:
+        previous["stages"]["11_texture"]["status"] = "failed"
+    else:
+        previous["stages"].pop("11_texture")
+    previous["stage_settings"].pop("10_texture_mesh")
+    for key in ("texture_resolution_level", "seam_leveling"):
+        previous["stage_settings"]["11_texture"].pop(key)
+    for key in (
+        "max_faces",
+        "texture_size",
+        "texture_resolution_level",
+        "seam_leveling",
+        "memory_limit_mb",
+        "min_free_disk_gb",
+    ):
+        previous["signature"]["config"].pop(key)
+    if schema == 1:
+        previous.pop("stage_settings")
+    write_json(config.output / "manifest.json", previous)
+    calls.clear()
+    pipeline.run(replace(config, resume=True, restart_from="texture", max_faces=2_000_000))
+    assert calls == ["10_texture_mesh", "11_texture", "12_export"]
+    assert manifest(config)["stages"]["10_refine"] == previous["stages"]["10_refine"]
+
+
+@pytest.mark.parametrize("schema", [1, 2])
+def test_upgrading_completed_legacy_bake_preserves_full_resolution(simulated_run, schema):
+    config, calls, _ = simulated_run
+    config = replace(config, quality="preview")
+    pipeline.run(config)
+    saved = manifest(config)
+    saved["schema"] = schema
+    saved["stages"].pop("10_texture_mesh")
+    saved["stage_settings"].pop("10_texture_mesh")
+    if schema == 1:
+        saved.pop("stage_settings")
+    else:
+        for key in ("texture_resolution_level", "seam_leveling"):
+            saved["stage_settings"]["11_texture"].pop(key)
+    for key in (
+        "max_faces",
+        "texture_size",
+        "texture_resolution_level",
+        "seam_leveling",
+        "memory_limit_mb",
+        "min_free_disk_gb",
+        "descriptor_cache_mb",
+    ):
+        saved["signature"]["config"].pop(key)
+    write_json(config.output / "manifest.json", saved)
+    calls.clear()
+    resumed = run_config({"images": config.images, "output": config.output, "resume": True})
+    assert resumed.max_faces == 0 and resumed.texture_resolution_level == 0
+    pipeline.run(resumed)
+    assert calls == ["10_texture_mesh"]
+    assert manifest(config)["stages"]["11_texture"] == saved["stages"]["11_texture"]
 
 
 def test_explicit_restart_includes_earlier_parameter_changes(simulated_run):

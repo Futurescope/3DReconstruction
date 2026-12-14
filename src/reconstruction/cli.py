@@ -2,9 +2,10 @@ import argparse
 import json
 import logging
 import sys
+from dataclasses import fields
 from pathlib import Path
 
-from reconstruction.config import PRESETS, Config
+from reconstruction.config import PRESETS, SEAM_MODES, Config
 from reconstruction.pairing import PAIRING_MODES
 
 
@@ -26,43 +27,66 @@ def parser():
     doctor.add_argument("--dense-backend", choices=["auto", "cuda", "cpu"], default="auto")
     doctor.add_argument("--openmvs-bin", type=Path)
     doctor.add_argument("--json", type=Path, help="Write the diagnostic report")
-    run = commands.add_parser("run", help="Reconstruct a folder of overlapping photographs")
+    # Preserve the distinction between omitted flags and explicit overrides on resume.
+    run = commands.add_parser(
+        "run",
+        help="Reconstruct a folder of overlapping photographs",
+        argument_default=argparse.SUPPRESS,
+    )
     run.add_argument("--images", type=Path, required=True)
     run.add_argument("--output", type=Path, required=True)
-    run.add_argument("--backend", choices=["auto", "cuda", "vulkan", "cpu"], default="auto")
-    run.add_argument("--quality", choices=list(PRESETS), default="high")
-    run.add_argument("--dense-backend", choices=["auto", "cuda", "cpu"], default="auto")
+    run.add_argument("--backend", choices=["auto", "cuda", "vulkan", "cpu"])
+    run.add_argument("--quality", choices=list(PRESETS))
+    run.add_argument("--dense-backend", choices=["auto", "cuda", "cpu"])
     run.add_argument("--openmvs-bin", type=Path)
-    run.add_argument("--gpu-index", type=int, default=0)
-    run.add_argument("--threads", type=int, default=0, help="0: at most 8 CPU threads")
-    run.add_argument("--tile-size", type=int, default=256)
+    run.add_argument("--gpu-index", type=int)
+    run.add_argument("--threads", type=int, help="0: at most 8 CPU threads")
+    run.add_argument("--tile-size", type=int)
+    run.add_argument(
+        "--memory-limit-mb", type=int, help="Stop a child process above this RSS in MiB (0: off)"
+    )
+    run.add_argument(
+        "--min-free-disk-gb", type=int, help="Stop below this free output space in GiB (0: off)"
+    )
     run.add_argument(
         "--descriptor-cache-mb",
         type=int,
-        default=128,
         help="Memory budget for cached host/device descriptors; 0 disables caching",
     )
-    run.add_argument("--ratio", type=float, default=0.8)
-    run.add_argument("--max-distance", type=float, default=0.7)
-    run.add_argument("--min-registered-fraction", type=float, default=0.8)
-    run.add_argument("--camera-model", default="SIMPLE_RADIAL")
-    run.add_argument("--single-camera", action="store_true")
-    run.add_argument("--camera-params", default="", help="Known COLMAP camera intrinsics")
+    run.add_argument("--ratio", type=float)
+    run.add_argument("--max-distance", type=float)
+    run.add_argument("--min-registered-fraction", type=float)
+    run.add_argument("--camera-model")
+    run.add_argument("--single-camera", action=argparse.BooleanOptionalAction)
+    run.add_argument("--camera-params", help="Known COLMAP camera intrinsics")
     run.add_argument(
         "--pairing",
         choices=PAIRING_MODES,
-        default="auto",
         help="Auto uses exhaustive search for small sets and hybrid retrieval for larger sets",
     )
-    run.add_argument("--overlap", type=int, default=15, help="Number of adjacent views to match")
+    run.add_argument("--overlap", type=int, help="Number of adjacent views to match")
     run.add_argument(
         "--ring-size",
         type=int,
-        default=0,
         help="Images per ordered capture ring, for auto/hybrid (0: unknown)",
     )
     run.add_argument("--dense-size", type=int, help="Override maximum depth-map image dimension")
     run.add_argument("--max-features", type=int, help="Override feature count per image")
+    run.add_argument(
+        "--max-faces",
+        type=int,
+        help="Target face count for texturing only (0: use the full refined mesh)",
+    )
+    run.add_argument(
+        "--texture-resolution-level",
+        type=int,
+        choices=range(5),
+        help="Image downsampling steps for texturing only (0: original, 1: half dimensions)",
+    )
+    run.add_argument(
+        "--texture-size", type=int, help="Maximum edge of each texture atlas in pixels"
+    )
+    run.add_argument("--seam-leveling", choices=SEAM_MODES, help="Texture seam correction")
     run.add_argument(
         "--resume",
         action="store_true",
@@ -80,6 +104,24 @@ def parser():
     )
     sample.add_argument("--output", type=Path, default=Path("data/SceauxCastle"))
     return cli
+
+
+def run_config(arguments):
+    from reconstruction.workspace import saved_config
+
+    if not arguments.get("resume"):
+        return Config(**arguments)
+    manifest = arguments["output"] / "manifest.json"
+    if not manifest.is_file():
+        raise ValueError("--resume requires an existing manifest.json")
+    previous = saved_config(json.loads(manifest.read_text(encoding="utf-8")))
+    # An output directory must never be able to select an executable on its own.
+    if previous.get("openmvs_bin") and "openmvs_bin" not in arguments:
+        raise ValueError("Repeat --openmvs-bin when resuming with a custom engine directory")
+    excluded = {"images", "output", "openmvs_bin", "resume", "restart_from"}
+    keys = {field.name for field in fields(Config)} - excluded
+    defaults = {key: previous[key] for key in keys if key in previous}
+    return Config(**{**defaults, **arguments})
 
 
 def main(argv=None):
@@ -115,7 +157,7 @@ def main(argv=None):
         elif command == "run":
             from reconstruction.pipeline import run
 
-            report = run(Config(**arguments))
+            report = run(run_config(arguments))
             print(json.dumps(report["outputs"], indent=2))
         elif command == "inspect":
             from reconstruction.artifacts import inspect_obj

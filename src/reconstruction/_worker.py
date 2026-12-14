@@ -17,6 +17,14 @@ def main():
         from reconstruction.matching import smoke_test
 
         result = smoke_test(request["backend"], request["gpu_index"], Path(request["cache"]))
+    elif action == "export":
+        from PIL import Image
+
+        from reconstruction.artifacts import export_mesh
+
+        # Only this isolated process reads the engine's atlases, up to 16384 x 16384.
+        Image.MAX_IMAGE_PIXELS = 16384**2
+        result = export_mesh(Path(request["obj"]), folder)
     else:
         from reconstruction import sfm
 

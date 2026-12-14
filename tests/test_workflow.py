@@ -71,6 +71,12 @@ def test_config_rejects_nested_output_and_invalid_values(tmp_path):
         replace(config, backend="vulkan", dense_backend="cuda"),
         replace(config, restart_from="texture"),
         replace(config, descriptor_cache_mb=-1),
+        replace(config, memory_limit_mb=-1),
+        replace(config, min_free_disk_gb=-1),
+        replace(config, max_faces=-1),
+        replace(config, texture_size=8191),
+        replace(config, texture_resolution_level=5),
+        replace(config, seam_leveling="unknown"),
     ):
         with pytest.raises(ValueError):
             invalid.validate()
@@ -163,6 +169,48 @@ def test_exif_rotation_and_source_preservation(tmp_path):
 def test_archive_traversal_rejected(tmp_path):
     with pytest.raises(RuntimeError):
         validate_archive_path(tmp_path, "../../escape.txt")
+
+
+def test_mpo_primary_frame_is_lossless_rotated_and_mapped(tmp_path):
+    source, work = tmp_path / "photos", tmp_path / "work"
+    source.mkdir()
+    work.mkdir()
+    exif = Image.Exif()
+    exif[274] = 6
+    exif[272] = "Camera"
+    for i, suffix in enumerate((".JPG", ".mpo", ".jpeg")):
+        primary = Image.new("RGB", (120, 80), (200, 20 * i, 10))
+        primary.save(
+            source / f"{i}{suffix}",
+            format="MPO",
+            save_all=True,
+            exif=exif,
+            append_images=[Image.new("RGB", (120, 80), "blue")],
+        )
+    records = inventory(source)
+    result = prepare(source, records, work, True)
+    mapping = json.loads(Path(result["image_map"]).read_text())
+    assert len(mapping) == 3
+    for record in mapping:
+        assert record["format"] == "MPO"
+        assert record["selected_frame"] == 0 and record["frame_count"] == 2
+        with (
+            Image.open(source / record["source"]) as original,
+            Image.open(Path(result["images"]) / record["name"]) as copy,
+        ):
+            assert copy.size == (80, 120)
+            assert copy.format == "PNG"
+            assert copy.getexif()[274] == 1 and copy.getexif()[272] == "Camera"
+            assert copy.tobytes() == original.transpose(Image.Transpose.ROTATE_270).tobytes()
+    assert inventory(source) == records
+
+
+def test_other_multiframe_formats_remain_rejected(tmp_path):
+    Image.new("RGB", (64, 64), "red").save(
+        tmp_path / "frames.tiff", save_all=True, append_images=[Image.new("RGB", (64, 64), "blue")]
+    )
+    with pytest.raises(ValueError, match="single-frame"):
+        inventory(tmp_path)
 
 
 def test_duplicate_photos_fail_with_source_names(tmp_path):

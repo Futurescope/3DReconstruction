@@ -14,13 +14,16 @@ class Quality:
     geometric_iterations: int
     texture_size: int
     virtual_face_images: int
+    max_faces: int
+    texture_resolution_level: int
 
 
 PRESETS = {
-    "preview": Quality(1600, 4096, 1000, 5, 3, 2, 4096, 0),
-    "high": Quality(3200, 8192, 3200, 8, 5, 3, 8192, 3),
-    "ultra": Quality(6000, 16384, 6000, 12, 6, 4, 16384, 3),
+    "preview": Quality(1600, 4096, 1000, 5, 3, 2, 4096, 0, 500_000, 1),
+    "high": Quality(3200, 8192, 3200, 8, 5, 3, 8192, 3, 2_000_000, 0),
+    "ultra": Quality(6000, 16384, 6000, 12, 6, 4, 16384, 3, 5_000_000, 0),
 }
+SEAM_MODES = ("none", "local", "global", "both")
 
 
 @dataclass(frozen=True)
@@ -46,6 +49,12 @@ class Config:
     ring_size: int = 0
     dense_size: int | None = None
     max_features: int | None = None
+    max_faces: int | None = None
+    texture_resolution_level: int | None = None
+    texture_size: int | None = None
+    seam_leveling: str = "none"
+    memory_limit_mb: int = 0
+    min_free_disk_gb: int = 0
     resume: bool = False
     restart_from: str | None = None
 
@@ -79,6 +88,21 @@ class Config:
             raise ValueError("dense_size must be >= 320")
         if self.max_features is not None and self.max_features < 128:
             raise ValueError("max_features must be >= 128")
+        if self.max_faces is not None and not 0 <= self.max_faces <= 4_294_967_295:
+            raise ValueError("--max-faces must be a non-negative 32-bit integer")
+        if (
+            self.texture_resolution_level is not None
+            and not 0 <= self.texture_resolution_level <= 4
+        ):
+            raise ValueError("--texture-resolution-level must be in [0, 4]")
+        if self.texture_size is not None and (
+            not 256 <= self.texture_size <= 16384 or self.texture_size & (self.texture_size - 1)
+        ):
+            raise ValueError("--texture-size must be a power of two in [256, 16384]")
+        if self.seam_leveling not in SEAM_MODES:
+            raise ValueError(f"Unknown seam leveling mode: {self.seam_leveling}")
+        if self.memory_limit_mb < 0 or self.min_free_disk_gb < 0:
+            raise ValueError("--memory-limit-mb and --min-free-disk-gb must be >= 0")
         images, output = self.images.resolve(), self.output.resolve()
         if not images.is_dir():
             raise ValueError(f"Image folder does not exist: {images}")
@@ -87,16 +111,22 @@ class Config:
 
     def settings(self):
         settings = asdict(PRESETS[self.quality])
-        for key in ("dense_size", "max_features"):
+        for key in (
+            "dense_size",
+            "max_features",
+            "max_faces",
+            "texture_resolution_level",
+            "texture_size",
+        ):
             if getattr(self, key) is not None:
                 settings[key] = getattr(self, key)
+        settings["seam_leveling"] = self.seam_leveling
         return settings
 
     def signature(self):
         result = asdict(self)
         result.pop("resume")
         result.pop("restart_from")
-        result.pop("descriptor_cache_mb")
         if self.ring_size == 0:
             result.pop("ring_size")
         for key in ("images", "output", "openmvs_bin"):
@@ -150,9 +180,15 @@ class Config:
                 "gpu_index": dense_device,
                 "views": settings["views"],
             },
+            "10_texture_mesh": {
+                "engine": engines["ReconstructMesh"],
+                "max_faces": settings["max_faces"],
+            },
             "11_texture": {
                 "engine": engines["TextureMesh"],
                 "texture_size": settings["texture_size"],
+                "texture_resolution_level": settings["texture_resolution_level"],
+                "seam_leveling": settings["seam_leveling"],
                 "virtual_face_images": settings["virtual_face_images"],
             },
             "12_export": {},

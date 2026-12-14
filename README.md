@@ -51,6 +51,10 @@
 `--backend auto` 按 CUDA、Vulkan、CPU 顺序探测，报告记录实际后端。
 显式选择 `cuda` 或 `vulkan` 时，后端初始化或运算失败会终止并给出日志位置。
 
+DJI 等相机生成的 MPO 照片可以直接放进输入目录，包括扩展名为 `.JPG` 的文件。
+程序读取第 0 帧，校正 EXIF 方向并保存无损 PNG 工作副本，原文件保持不变。
+`01_images` 下的 `image-map.json` 记录源文件、总帧数和所选帧。其他多帧格式仍需先选取单帧。
+
 同一台相机、相同焦距和相同图片尺寸的照片可以添加 `--single-camera`，
 使用共享内参。混用相机或改变焦距时使用默认模式。已知内参可通过
 `--camera-model` 与 `--camera-params` 传入 COLMAP 格式参数。
@@ -72,7 +76,8 @@ runs/object/
     07_mvs_import/...        OpenMVS 场景
     08_depth/...             深度图、稠密点云
     09_mesh/...              初始三角网格
-    10_refine/...            照片一致性网格细化
+    10_refine/...            保留完整精度的 refined.ply 和 refined.mvs
+    10_texture_mesh/...      纹理用网格和减面统计，低于上限时直接引用原件
     11_texture/...           纹理烘焙
     12_export/...            OBJ、MTL、纹理、GLB、网格检查报告
 ```
@@ -90,7 +95,7 @@ GLB 可作为单个文件导入 Blender 等支持 glTF 的工具；OBJ 和同目
 ### 质量与资源
 
 默认 `--quality high` 开启仿射/DSP-SIFT、严格几何验证、多视图一致性、
-网格细化和原分辨率纹理烘焙。`preview` 用于较快检查照片覆盖，`ultra` 增加特征、
+网格细化和原分辨率纹理采样。`preview` 用于较快检查照片覆盖，`ultra` 增加特征、
 深度图分辨率和邻居视图，资源需求也相应增加。
 `high` 与 `ultra` 对共面三角形联合选择纹理视图，减少照片切换造成的块状色差。
 
@@ -101,6 +106,25 @@ GLB 可作为单个文件导入 Blender 等支持 glTF 的工具；OBJ 和同目
 小显存设备可先指定 `--dense-size 2400`；这只限制深度估计尺寸，纹理保留源图
 分辨率。`--threads 4` 限制 CPU 并行度，默认最多使用 8 个 CPU 线程。
 `--tile-size 128` 可以减小 GPU 匹配工作块。
+
+| 质量预设 | 纹理用网格面数上限 | 纹理输入降采样级别 | 单张贴图最大边长 |
+| --- | ---: | ---: | ---: |
+| `preview` | 500,000 | 1 | 4096 |
+| `high` | 2,000,000 | 0 | 8192 |
+| `ultra` | 5,000,000 | 0 | 16384 |
+
+- `--max-faces` 只控制纹理和最终 OBJ、GLB 的网格。超过上限时从完整细化结果生成独立副本。
+  `0` 直接使用全精度网格，面数多时会显著增加烘焙、导出和查看的开销。
+- `--texture-resolution-level` 可取 0 到 4。0 使用去畸变原图，每升一级将采样宽高各减半，
+  受引擎的最小分辨率限制。大场景试跑可用 1，精细纹理可用 0。
+- `--texture-size` 控制每张贴图的边长上限，支持 256 到 16384 之间的 2 的幂。
+  引擎可生成多张贴图。如果单个纹理块放不下，可增大边长或提高降采样级别后续跑。
+- `--seam-leveling` 默认 `none` 保留原图颜色，可选 `local`、`global`、`both` 校正接缝。
+
+Windows 的计算子进程以低于正常的优先级运行。可用 `--memory-limit-mb 24576` 限制单个
+计算子进程的常驻内存（MiB），用 `--min-free-disk-gb 20` 在输出盘保留 20 GiB。
+两项默认均为 0，表示关闭。启用后约每 2 秒检查一次，触发时停止当前子进程，
+保留已完成阶段。采样期间可能短暂超过阈值，内存值不含显存。
 
 匹配阶段缓存已归一化的描述子及其设备数组，默认缓存预算为 128 MiB。
 `--descriptor-cache-mb 64` 可降低缓存预算，`0` 关闭缓存；当前照片对和匹配工作区
@@ -140,9 +164,26 @@ AMD 显卡使用 `--backend vulkan`。可先在本机运行以下可选测速，
 .\scripts\reconstruct.ps1 run --images .\data\object --output .\runs\object --backend vulkan --resume
 ```
 
-续跑使用相同原图。项目核对输入、阶段参数、引擎和已完成产物，并复用可用阶段。
+续跑使用相同原图和输出路径。命令行沿用上次保存的参数，只需给出要调整的项。
+自定义引擎目录需再次指定 `--openmvs-bin`。用 `--no-single-camera` 可取消共享内参。
+项目核对输入、阶段参数、引擎和已完成产物，并复用可用阶段。
 参数或引擎改变时，从最早受影响的阶段及其后续阶段重算，保留旧产物与配置历史。
-调整 `--threads`、`--tile-size` 或 `--descriptor-cache-mb` 时，已完成阶段继续复用。
+调整线程、分块、缓存、内存和磁盘限制时，已完成阶段继续复用。
+
+已有完整细化网格时，可以直接调整减面或纹理。下面的两个命令依次执行时，第二次复用第一次的减面副本。
+
+```powershell
+# 从完整细化网格生成 200 万面以内的副本，先用较低纹理采样分辨率检查覆盖
+.\scripts\reconstruct.ps1 run --images .\data\object --output .\runs\object --resume --max-faces 2000000 --texture-resolution-level 1 --texture-size 8192
+
+# 保留减面结果，只用原图分辨率重新烘焙并导出
+.\scripts\reconstruct.ps1 run --images .\data\object --output .\runs\object --resume --texture-resolution-level 0
+```
+
+修改面数上限时始终从 `10_refine` 重新生成副本。历史版本保留在各自的尝试目录中。
+报告的 `outputs.refined_ply`、`outputs.refined_mvs` 指向高精度原件，`outputs.texture_ply`
+指向本次纹理用网格，`texture_mesh` 记录原始面数、目标上限和实际面数。
+旧任务如果使用预先转换的 PNG，续跑时仍使用原 PNG 目录。直接读取 MPO 时请新建输出目录。
 
 匹配中断时也可以使用 `--resume`。每对照片算完后独立保存，未达到 15 个匹配点的
 照片对也会记录。保留整个输出目录，包括 `work/03_matching/pairs-*.sqlite3` 及其附属文件。
@@ -150,6 +191,8 @@ AMD 显卡使用 `--backend vulkan`。可先在本机运行以下可选测速，
 混合配对会保留可复用的已达标照片对。切换匹配后端、设备、阈值或特征库时使用独立断点。
 
 查看控制台或本次匹配目录中的 `progress.json` 了解已处理、已复用和已达标的照片对数。
+OpenMVS 和导出子进程在各自的尝试目录下更新 `progress.json`，记录运行时间、当前步骤、
+内存、可用磁盘和日志静默时间。百分比和剩余秒数对应当前步骤，缺少可靠数据时为 `null`。
 完成后 `report.json` 的 `matching` 字段记录实际配对方式、处理总数、复用数和几何验证结果。
 续跑依赖原有路径。在另一台主机的新目录验证时，使用新输出目录开始重建。
 
@@ -160,7 +203,7 @@ AMD 显卡使用 `--backend vulkan`。可先在本机运行以下可选测速，
 ```
 
 `--resume` 要求输出目录已有运行记录。原图或项目版本变化时使用新的输出目录。
-已有记录缺少阶段设置时，可先使用原参数续跑，或仅调整上述资源参数。
+旧记录缺少阶段设置时，可以调整减面、纹理和资源参数，其余参数沿用原值。
 `report.json` 记录运行与失败状态；失败记录包含阶段和错误信息。
 
 重做纹理时，在原命令后添加 `--resume --restart-from texture`。也支持
@@ -236,7 +279,7 @@ uv pip install --python .venv/Scripts/python.exe -e '.[visual]'
 .\.venv\Scripts\python.exe scripts\render_check.py .\runs\demo
 ```
 
-默认关闭 OpenMVS 的全局及局部接缝校正，纹理保留源照片颜色。
+默认关闭 OpenMVS 的全局及局部接缝校正，纹理保留源照片颜色。可用 `--seam-leveling both` 对比校正效果。
 曝光差异较大的照片可能出现接缝，拍摄时应尽量锁定曝光。
 视觉检查会记录渲染与参考照片亮度；样例可增加 `--max-dark-mismatch 0.05` 检查黑斑回归。
 
